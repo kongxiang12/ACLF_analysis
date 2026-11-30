@@ -141,7 +141,8 @@ manuscript_baseline_details <- function(inp) {
     units["lab_inr"] <- "unitless"
     units["lab_ammonia"] <- "unit not verified"
     assert(all(historical$variable %in% names(english)) && all(historical$variable %in% names(units)), "Candidate labels/units incomplete.")
-    count_in_china <- c("lab_basophils", "lab_eosinophils", "lab_lymphocytes", "lab_monocytes", "lab_neutrophils")
+    differential_counts <- c("lab_basophils", "lab_eosinophils", "lab_lymphocytes", "lab_monocytes", "lab_neutrophils")
+    units[differential_counts] <- "×10⁹/L"
     binary <- c("gender_male", "circ_of", "resp_of", "hospital_mortality")
     co <- inp$cohorts
     co[["eICU external"]]$x$lab_ammonia <- inp$reporting$ammonia_eicu
@@ -158,6 +159,17 @@ manuscript_baseline_details <- function(inp) {
             bad <- is.finite(rbc) & (rbc <= 0 | rbc > 20)
             assert(sum(bad) == 5L, "Chinese RBC reporting quality flag changed; verify before summarizing.")
             x$lab_red_blood_cells[bad] <- NA_real_
+        }
+        if (ds %in% DATASETS[1:2]) {
+            wbc <- suppressWarnings(as.numeric(x$lab_wbc))
+            for (v in differential_counts) {
+                percentage <- suppressWarnings(as.numeric(x[[v]]))
+                valid <- is.finite(percentage) & percentage >= 0 & percentage <= 100 &
+                    is.finite(wbc) & wbc > 0
+                absolute_count <- rep(NA_real_, nrow(x))
+                absolute_count[valid] <- wbc[valid] * percentage[valid] / 100
+                x[[v]] <- absolute_count
+            }
         }
         co[[ds]]$x <- x
     }
@@ -190,10 +202,6 @@ manuscript_baseline_details <- function(inp) {
     }
     compare_cohorts <- function(v) {
         result <- list(P_overall = NA_real_, P_display = "", comparison_test = "", comparison_note = "")
-        if (v %in% count_in_china) {
-            result$comparison_note <- "Not tested: units differ or could not be verified across all three cohorts."
-            return(result)
-        }
         z <- lapply(DATASETS, function(ds) {
             x <- get_value(ds, v)
             x[is.finite(x)]
@@ -261,15 +269,11 @@ manuscript_baseline_details <- function(inp) {
             row[[ds]] <- format_value(z[[ds]], v)
             row[[paste0("missing_", ds)]] <- sum(is.na(z[[ds]]))
             row[[paste0("n_", ds)]] <- length(z[[ds]])
-            row[[paste0("unit_", ds)]] <- if (ds == "China external" && v %in% count_in_china) 
-                "10^9/L"
-            else unit
+            row[[paste0("unit_", ds)]] <- unit
         }
         row$SMD_eICU_vs_MIMIC <- smd(z[[1]], z[[2]], v)
-        row$SMD_China_vs_MIMIC <- if (v %in% count_in_china) 
-            NA_real_
-        else smd(z[[1]], z[[3]], v)
-        row$China_unit_comparable <- !v %in% count_in_china
+        row$SMD_China_vs_MIMIC <- smd(z[[1]], z[[3]], v)
+        row$China_unit_comparable <- TRUE
         row$eICU_unit_comparable <- TRUE
         row$summary_type <- if (v %in% binary) 
             "n (%)"
@@ -290,7 +294,8 @@ manuscript_baseline_details <- function(inp) {
         !screen$external_missing_le_50pct, "Missing >50% in both US cohorts", ifelse(!screen$full_development_missing_le_50pct, 
         "Missing >50% in MIMIC", "Missing >50% in original eICU")))
     screen$historical_eICU_missing <- screen$eICU_missing
-    screen$MIMIC_n <- length(inp$mimic_development$y)
+    screen$MIMIC_n <- all[["n_MIMIC OOF"]]
+    screen$MIMIC_missing <- all[["missing_MIMIC OOF"]] / screen$MIMIC_n
     screen$eICU_n <- all[["n_eICU external"]]
     screen$eICU_missing <- all[["missing_eICU external"]]/screen$eICU_n
     stopifnot(sum(screen$full_model) == 27L, sum(screen$ElasticNet_reduced) == 10L, sum(screen$LightGBM_reduced) == 8L)
@@ -840,85 +845,6 @@ manuscript_plot_reduction_delta <- function(d, metric = "AUC", bootstrap = NULL,
     if ("bootstrap" %in% names(d) && length(unique(d$bootstrap)) > 1) 
         g <- g + ggplot2::facet_wrap(~bootstrap)
     g
-}
-
-manuscript_plot_flow <- function(cohorts, counts) {
-    manuscript_plot_require(cohorts, c("dataset", "n", "events"), "cohort flow data")
-    public_datasets <- DATASETS[1:2]
-    counts <- counts[match(public_datasets, counts$dataset), , drop = FALSE]
-    cohorts <- cohorts[match(public_datasets, cohorts$dataset), , drop = FALSE]
-    assert(all(with(counts, source - study_excluded - no_AD == AD & AD - not_sufficient == eligible & eligible - repeated == 
-        one_per_person & one_per_person - unknown_outcome == known_outcome_n & known_outcome_n - excluded_early_discharge - 
-        excluded_date_conflict == final & known_outcome_deaths - excluded_24h_deaths == deaths)) && all(counts$final == cohorts$n) && 
-        all(counts$deaths == cohorts$events), "Flow counts disagree with primary evaluation.")
-    f <- function(x) format(x, big.mark = ",", scientific = FALSE, trim = TRUE)
-    boxes <- list()
-    arrows <- list()
-    notes <- list()
-    box <- function(x, y, label, height = 0.78, final = FALSE) {
-        boxes[[length(boxes) + 1L]] <<- data.frame(x = x, y = y, label = label, height = height, final = final)
-    }
-    arrow <- function(x, top, bottom) {
-        arrows[[length(arrows) + 1L]] <<- data.frame(x = x, top = top, bottom = bottom)
-    }
-    note <- function(x, y, label) {
-        notes[[length(notes) + 1L]] <<- data.frame(x = x, y = y, label = label)
-    }
-    for (i in 1:2) {
-        z <- counts[i, ]
-        stem <- i - 0.4
-        box(i, 9.02, paste0(if (i == 1) 
-            "Cirrhosis admissions"
-        else "Cirrhosis admissions\nFirst ICU stay per admission", "\nn = ", f(z$source)), height = 1)
-        box(i, 7.04, paste0("Admissions with AD proxy\nn = ", f(z$AD)))
-        box(i, 5.38, paste0("LRC eligibility established\nn = ", f(z$eligible)))
-        box(i, 3.73, paste0("One admission per patient\nn = ", f(z$one_per_person), if (i == 1) 
-            paste0(" (", f(z$known_outcome_deaths), " deaths)")
-        else ""))
-        arrow(stem, 8.52, 7.43)
-        note(i - 0.3, 7.98, paste0("Initial exclusions: ", f(z$study_excluded), "\nNo AD proxy: ", f(z$no_AD)))
-        arrow(stem, 6.65, 5.77)
-        note(i - 0.3, 6.21, paste0("LRC criteria not established\nn = ", f(z$not_sufficient)))
-        arrow(stem, 4.99, 4.12)
-        note(i - 0.3, 4.56, paste0("Repeat admissions: ", f(z$repeated)))
-        arrow(stem, 3.34, 2.19)
-        note(i - 0.3, 2.76, if (i == 1) 
-            paste0(f(z$excluded_early_discharge), " discharged alive by 24 h\n", f(z$excluded_date_conflict), " record with conflicting dates")
-        else paste0("Unknown outcome: ", f(z$unknown_outcome), "\n", f(z$excluded_early_discharge), " discharged alive by 24 h"))
-        box(i, 1.72, paste0(if (i == 1) 
-            "Development and internal evaluation"
-        else "External validation", "\nn = ", f(cohorts$n[i]), "  |  ", f(cohorts$events[i]), " deaths"), height = 0.94, 
-            final = TRUE)
-    }
-    boxes <- do.call(rbind, boxes)
-    arrows <- do.call(rbind, arrows)
-    notes <- do.call(rbind, notes)
-    headings <- data.frame(x = 1:2, label = c("MIMIC-IV 3.1", "eICU-CRD 2.0"))
-    box_layers <- lapply(seq_len(nrow(boxes)), function(i) {
-        z <- boxes[i, ]
-        fill <- if (z$final) 
-            "#EAF0F5"
-        else "white"
-        ggplot2::annotation_custom(grid::roundrectGrob(r = grid::unit(1.3, "mm"), gp = grid::gpar(fill = fill, col = "#52616B", 
-            lwd = 1)), xmin = z$x - 0.455, xmax = z$x + 0.455, ymin = z$y - z$height/2, ymax = z$y + z$height/2)
-    })
-    ggplot2::ggplot() + ggplot2::geom_segment(data = arrows, ggplot2::aes(x = x, y = top, xend = x, yend = bottom), colour = "#52616B", 
-        linewidth = 0.37, arrow = grid::arrow(length = grid::unit(1.25, "mm"), type = "closed")) + box_layers + ggplot2::geom_text(data = boxes, 
-        ggplot2::aes(x, y, label = label, fontface = ifelse(final, "bold", "plain")), family = "sans", size = 3.5, lineheight = 0.98, 
-        colour = "#20262B") + ggplot2::geom_text(data = notes, ggplot2::aes(x, y, label = label), hjust = 0, family = "sans", 
-        size = 3.23, lineheight = 1.06, colour = "#414D55") + ggplot2::geom_text(data = headings, ggplot2::aes(x, y = 9.93, 
-        label = label), fontface = "bold", family = "sans", size = 3.87, colour = "#244A67") + ggplot2::coord_cartesian(xlim = c(0.48, 
-        2.52), ylim = c(1.16, 10.17), expand = FALSE) + ggplot2::theme_void(base_family = "sans") + ggplot2::theme(plot.margin = grid::unit(c(1, 
-        1, 1, 1), "pt"))
-}
-
-manuscript_save_flow <- function(plot, directory) {
-    path <- file.path(directory, "Fig1_队列与时间窗")
-    manuscript_plot_save(plot, path, width = 6.8, height = 4.52, pdf = FALSE)
-    device <- if (capabilities("cairo")) 
-        grDevices::cairo_pdf
-    else grDevices::pdf
-    ggplot2::ggsave(paste0(path, ".pdf"), plot = plot, width = 6.8, height = 4.52, units = "in", device = device, bg = "white")
 }
 
 manuscript_save_panels <- function(plots, path_stub, width = 12, height = 9) {
@@ -1908,8 +1834,6 @@ labels<-setNames(inp$variables$label,inp$variables$variable);units<-setNames(inp
 units[c('lab_bicarbonate','lab_sodium','lab_potassium','lab_chloride')]<-'mmol/L';units['lab_wbc']<-'×10⁹/L'
 w(manuscript_variable_table(inp, labels, units), "Table2_predictors")
 base<-manuscript_baseline_details(inp);w(base$primary,'Table1_cohort_characteristics');w(base$all,'S1_candidate_distributions');w(base$screen,'S2_predictor_availability')
-flow<-data.frame(dataset=DATASETS,n=vapply(cohorts,function(z)length(z$y),0L),events=vapply(cohorts,function(z)sum(z$y),0.))
-manuscript_save_flow(manuscript_plot_flow(flow,source_bundle$reporting$flow_counts),fig)
 rank<-read.csv(file.path(out,'six_model_ranking.csv'));rank$model<-factor(rank$model,levels=rev(rank$model));rank$retained<-ifelse(rank$model%in%c('ElasticNet','LightGBM'),'Retained for reduction','Other model')
 w(rank,'S3_six_model_comparison')
 reduction <- new$scores
